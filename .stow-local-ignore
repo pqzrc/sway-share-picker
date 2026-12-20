@@ -1,0 +1,6 @@
+^/\.git(/|$)
+^/\.stow-local-ignore$
+^/README\.md$
+^/docs(/|$)
+^/install(/|$)
+^/install\.sh$

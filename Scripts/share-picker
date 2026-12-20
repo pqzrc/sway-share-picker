@@ -1,0 +1,298 @@
+#!/usr/bin/python3
+"""A dmenu-compatible window and monitor chooser for xdg-desktop-portal-wlr."""
+
+from concurrent.futures import ThreadPoolExecutor
+from ctypes import CDLL
+from dataclasses import dataclass
+import json
+import subprocess
+import sys
+
+import gi
+
+# The layer-shell shim must load before GTK's Wayland backend.
+CDLL("libgtk4-layer-shell.so")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GioUnix", "2.0")
+from gi.repository import Gdk, Gio, GioUnix, GLib, Gtk, Gtk4LayerShell as Layer, Pango
+
+
+CSS = """
+window { background: rgba(5, 6, 10, .56); font: 14px Inter, sans-serif; color: #fafafa; }
+.panel {
+  background: #1b1b1e; padding: 24px; border-radius: 24px;
+  border: 1px solid rgba(255,255,255,.12);
+  box-shadow: 0 18px 58px rgba(0,0,0,.42), 0 4px 12px rgba(0,0,0,.2);
+}
+.heading { font-size: 21px; font-weight: 700; letter-spacing: -.5px; }
+button {
+  color: #fafafa; background: #333338; border: 0; border-radius: 11px;
+  box-shadow: none; text-shadow: none; font-weight: 600; min-width: 72px;
+  min-height: 40px; padding: 0 16px; outline-offset: -3px;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+button:hover { background: #404047; }
+button:active { background: #29292e; }
+button:focus-visible { outline: 2px solid #afc8ff; }
+.share { background: #3266db; }
+.share:hover { background: #3a70e4; }
+.share:active { background: #285dce; }
+.share:disabled { background: #293653; color: #94a8d1; }
+.tile {
+  background: #27272b; padding: 6px; border-radius: 16px;
+  border: 2px solid transparent; outline-offset: -2px;
+}
+.tile:hover { background: #35353b; border-color: #505057; }
+.tile:checked { background: #233457; border-color: #669bff; }
+.preview { background: #111114; border-radius: 8px; color: #8d8d96; }
+.check {
+  color: white; background: #3771ee; border-radius: 50%; padding: 4px;
+  margin: 8px; box-shadow: 0 1px 5px rgba(0,0,0,.35);
+}
+.caption { margin: 4px 6px 5px; }
+.app { font-size: 14px; font-weight: 600; }
+.detail { font-size: 13px; font-weight: 400; color: #b6b6bf; }
+.tile:checked .detail { color: #c9dafe; }
+"""
+
+
+@dataclass
+class Source:
+    line: str  # Always send the original portal line back, never a reconstructed title.
+    selector: str
+    identifier: str
+    label: str
+    detail: str
+    icon: Gio.Icon
+
+
+def sway(request, fallback):
+    try:
+        return json.loads(subprocess.check_output(["swaymsg", "-rt", request], timeout=1))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return fallback
+
+
+def windows(node, workspace=None):
+    if node.get("type") == "workspace":
+        workspace = node["name"]
+    if identifier := node.get("foreign_toplevel_identifier"):
+        yield identifier, (node, workspace)
+    for child in node.get("nodes", []) + node.get("floating_nodes", []):
+        yield from windows(child, workspace)
+
+
+def sources(lines, tree):
+    # Some Wayland IDs match StartupWMClass rather than the desktop filename.
+    # Only index installed launchers: DesktopAppInfo.new raises for missing ones.
+    apps = {}
+    for app in Gio.AppInfo.get_all():
+        if isinstance(app, GioUnix.DesktopAppInfo) and app.get_startup_wm_class():
+            apps.setdefault(app.get_startup_wm_class(), app)
+        if desktop_id := app.get_id():
+            apps[desktop_id.removesuffix(".desktop")] = app
+
+    for line in lines:
+        if line.startswith("Monitor: "):
+            name, _, description = line[9:].partition(" ")
+            yield Source(line, "-o", name, f"Entire screen · {name}", description or name,
+                         Gio.ThemedIcon.new("video-display-symbolic"))
+        elif line.startswith("Window: "):
+            title, _, handle = line[8:].rpartition(" (")
+            identifier = handle.removesuffix(")")
+            node, workspace = tree.get(identifier, ({}, None))
+            app_id = node.get("app_id") or (node.get("window_properties") or {}).get("class")
+            app = apps.get(app_id)
+            label = app.get_display_name() if app else app_id or "Window"
+            icon = (app and app.get_icon()) or Gio.ThemedIcon.new("computer-symbolic")
+            if not title or title == label:
+                title = f"Workspace {workspace}" if workspace else "Application window"
+            yield Source(line, "-T", identifier, label, title, icon)
+
+
+def snapshot(source):
+    # Capture by handle, not screen coordinates: hidden workspaces work too.
+    try:
+        return subprocess.check_output(
+            ["grim", source.selector, source.identifier, "-s", "0.3", "-t", "jpeg", "-q", "90", "-"],
+            stderr=subprocess.DEVNULL, timeout=1.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def show_snapshot(picture, data):
+    if data:
+        try:
+            texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
+            picture.set_paintable(texture)
+            picture.set_visible(True)
+        except GLib.Error:
+            pass  # Leave the fallback icon and the source selectable.
+
+
+def tile(source, width, height):
+    button = Gtk.ToggleButton(css_classes=["tile"], tooltip_text=source.detail)
+    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+    button.set_child(body)
+    preview = Gtk.Overlay(css_classes=["preview"], width_request=width, height_request=height,
+                          overflow=Gtk.Overflow.HIDDEN)
+    body.append(preview)
+    preview.set_child(Gtk.Image(gicon=source.icon, pixel_size=42))
+    # An overlay doesn't resize the grid when a portrait or high-res image arrives.
+    picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, css_classes=["preview"], visible=False)
+    preview.add_overlay(picture)
+    check = Gtk.Image(icon_name="object-select-symbolic", css_classes=["check"],
+                      halign=Gtk.Align.END, valign=Gtk.Align.START, visible=False)
+    preview.add_overlay(check)
+    button.bind_property("active", check, "visible")
+    caption = Gtk.Box(spacing=10, css_classes=["caption"])
+    body.append(caption)
+    caption.append(Gtk.Image(gicon=source.icon, pixel_size=32))
+    text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+    caption.append(text)
+    for value, style in [(source.label, "app"), (source.detail, "detail")]:
+        text.append(Gtk.Label(label=value, xalign=0, css_classes=[style], single_line_mode=True,
+                              ellipsize=Pango.EllipsizeMode.END, max_width_chars=1))
+    return button, picture
+
+
+def overlay():
+    Gtk.Settings.get_default().props.gtk_icon_theme_name = "Adwaita"
+    display = Gdk.Display.get_default()
+    provider = Gtk.CssProvider()
+    provider.load_from_string(CSS)
+    # Keep the transparent overlay even with a global ~/.config/gtk-4.0/gtk.css.
+    Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+    focused = next((o["name"] for o in sway("get_outputs", []) if o["focused"]), None)
+    monitors = display.get_monitors()
+    monitor = next((m for m in monitors if m.get_connector() == focused), monitors[0])
+
+    win = Gtk.Window(decorated=False)
+    Layer.init_for_window(win)
+    Layer.set_namespace(win, "share-picker")
+    Layer.set_layer(win, Layer.Layer.OVERLAY)
+    Layer.set_monitor(win, monitor)
+    Layer.set_keyboard_mode(win, Layer.KeyboardMode.EXCLUSIVE)
+    Layer.set_exclusive_zone(win, -1)
+    for edge in (Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+        Layer.set_anchor(win, edge, True)
+    return win, monitor.get_geometry()
+
+
+def choose(items):
+    loop = GLib.MainLoop()
+    win, area = overlay()
+    win.connect("close-request", lambda *_: loop.quit())
+    panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20, css_classes=["panel"],
+                    halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+    win.set_child(panel)
+    kinds = {s.selector for s in items}
+    heading = "Choose what to share"
+    if len(kinds) == 1:
+        heading = "Share a window" if "-T" in kinds else "Share a screen"
+    panel.append(Gtk.Label(label=heading, css_classes=["heading"], xalign=0))
+
+    columns = min(2 if len(items) == 4 else 3, len(items), max(1, area.width // 320))
+    width = min({1: 440, 2: 340, 3: 288}[columns], (area.width - 96) // columns - 30)
+    height = min(width * 9 // 16, max(110, (area.height - 360) // 2))
+    scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                max_content_height=max(140, area.height - 210))
+    grid = Gtk.Grid(column_spacing=12, row_spacing=12, column_homogeneous=True)
+    scroll.set_child(grid)
+    panel.append(scroll)
+    actions = Gtk.Box(spacing=10, halign=Gtk.Align.END)
+    cancel = Gtk.Button(label="Cancel")
+    share = Gtk.Button(label="Share", css_classes=["share"], sensitive=False)
+    actions.append(cancel)
+    actions.append(share)
+    panel.append(actions)
+
+    buttons = []
+    result = None
+
+    def update_share(_button):
+        share.set_sensitive(any(b.get_active() for b in buttons))
+
+    def confirm(*_):
+        nonlocal result
+        for button, item in zip(buttons, items):
+            if button.get_active():
+                result = item.line
+                win.close()
+                return
+
+    def key_pressed(_, key, *_args):
+        if key == Gdk.KEY_Escape:
+            win.close()
+            return True
+        focus = win.get_focus()
+        if focus not in buttons:
+            return False
+        steps = {Gdk.KEY_Left: -1, Gdk.KEY_Right: 1, Gdk.KEY_Up: -columns, Gdk.KEY_Down: columns}
+        if key in steps:
+            index = min(len(buttons) - 1, max(0, buttons.index(focus) + steps[key]))
+            buttons[index].grab_focus()
+            buttons[index].set_active(True)
+            return True
+        if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and focus.get_active():
+            confirm()
+            return True
+        return False
+
+    def outside(_, count, x, y):
+        if win.pick(x, y, Gtk.PickFlags.DEFAULT) == win:
+            win.close()
+
+    keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+    keys.connect("key-pressed", key_pressed)
+    win.add_controller(keys)
+    click = Gtk.GestureClick()
+    click.connect("pressed", outside)
+    win.add_controller(click)
+    cancel.connect("clicked", lambda *_: win.close())
+    share.connect("clicked", confirm)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        # Take monitor snapshots before displaying the overlay to avoid capturing the picker.
+        screens = []
+        for i, item in enumerate(items):
+            button, preview = tile(item, width, height)
+            if buttons:
+                button.set_group(buttons[0])
+            button.connect("toggled", update_share)
+            buttons.append(button)
+            grid.attach(button, i % columns, i // columns, 1, 1)
+            job = pool.submit(snapshot, item)
+            if item.selector == "-o":
+                screens.append((job, preview))
+            else:
+                job.add_done_callback(
+                    lambda future, view=preview: GLib.idle_add(show_snapshot, view, future.result())
+                )
+        for job, preview in screens:
+            show_snapshot(preview, job.result())
+        win.present()
+        loop.run()
+        pool.shutdown(wait=False, cancel_futures=True)
+    return result
+
+
+def main():
+    preview = sys.argv[1:] == ["--preview"]
+    tree = dict(windows(sway("get_tree", {})))
+    if preview:
+        lines = [f"Window: {node['name']} ({identifier})" for identifier, (node, _) in tree.items()]
+    else:
+        lines = sys.stdin.read().split("\n")
+    items = list(sources(lines, tree))
+    if items:
+        choice = choose(items)
+        if choice and not preview:
+            print(choice)
+
+
+if __name__ == "__main__":
+    main()
